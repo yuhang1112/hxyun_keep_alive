@@ -34,7 +34,7 @@ from datetime import datetime
 from logging.handlers import TimedRotatingFileHandler
 
 # 脚本版本号：打包时 exe 文件名会自动携带该版本号与构建时间戳
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 
 # ============================================================================
 # 一、可配置参数（按需修改）
@@ -77,6 +77,13 @@ MOUSEEVENTF_MOVE = 0x0001       # 鼠标相对移动
 ES_CONTINUOUS = 0x80000000      # 持续生效，直到下次调用清除
 ES_SYSTEM_REQUIRED = 0x00000001  # 阻止系统进入睡眠
 ES_DISPLAY_REQUIRED = 0x00000002  # 阻止关闭显示器
+
+# ULONG_PTR：指针大小的无符号整数（keybd_event / mouse_event 的 dwExtraInfo 参数类型）。
+# 部分 Python 版本的 ctypes.wintypes 没有 ULONG_PTR 这个名称，这里做兼容兜底。
+try:
+    ULONG_PTR = wintypes.ULONG_PTR
+except AttributeError:
+    ULONG_PTR = ctypes.c_size_t
 
 
 class MOUSEINPUT(ctypes.Structure):
@@ -193,9 +200,9 @@ def _user32():
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
     user32.SendInput.restype = wintypes.UINT
-    user32.keybd_event.argtypes = [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, wintypes.ULONG_PTR]
+    user32.keybd_event.argtypes = [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ULONG_PTR]
     user32.keybd_event.restype = None
-    user32.mouse_event.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.ULONG_PTR]
+    user32.mouse_event.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ULONG_PTR]
     user32.mouse_event.restype = None
     return user32
 
@@ -284,21 +291,21 @@ def perform_wake_action():
         try:
             keep_system_awake()
             any_ok = True
-        except OSError as exc:
+        except Exception as exc:
             logger.warning("SetThreadExecutionState 调用失败：%s", exc)
 
     if WAKE_METHOD in ("key", "both"):
         try:
             press_key(VK_F15)
             any_ok = True
-        except OSError as exc:
+        except Exception as exc:
             logger.info("模拟按键未生效（不影响防休眠）：%s", exc)
 
     if WAKE_METHOD in ("mouse", "both"):
         try:
             move_mouse()
             any_ok = True
-        except OSError as exc:
+        except Exception as exc:
             logger.info("鼠标微移未生效（不影响防休眠）：%s", exc)
 
     if not any_ok:
