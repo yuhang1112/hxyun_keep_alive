@@ -3,57 +3,55 @@
 云桌面防关机 / 防休眠守护脚本（单文件版）
 
 功能说明：
-    1. 仅在指定的「防休眠时间段」内执行防休眠动作。
-    2. 防休眠动作优先模拟按下一颗无害按键（F15），失败时自动降级为鼠标微移，
-       同时可选调用 Windows API（SetThreadExecutionState）阻止系统休眠。
-    3. 非防休眠时段脚本挂起，每隔一段时间醒来检查一次时间，避免无谓占用 CPU。
+    1. 全天候（7x24 小时）执行防关机 / 防休眠动作，不再区分时间段。
+    2. 防休眠以 Windows API（SetThreadExecutionState）为主，该方式在会话锁定、
+       远程桌面断开等场景下依然可靠；同时模拟按下一颗无害按键（F15），并可选
+       辅以鼠标微移作为补充手段。
+    3. 模拟按键 / 鼠标被系统拦截（如远程桌面锁定、UIPI 权限限制）时，不再当作
+       告警，仅记录 INFO 日志——因为真正的防休眠由 SetThreadExecutionState 保证。
     4. 日志同时输出到控制台与同目录 keep_alive.log（按天滚动，默认保留 7 天）。
     5. 全局异常捕获，偶发的系统调用失败不会导致脚本静默崩溃。
 
 适用范围：
     Windows 企业云桌面；可用 PyInstaller 打包为单文件 .exe 后台运行。
 
-打包示例：
+打包示例（文件名自动带上版本号与时间戳，详见 build.ps1 与 .github/workflows/build.yml）：
     # 带控制台窗口（方便测试阶段观察日志）：
-    pyinstaller -F -n keep_alive keep_alive.py
+    pyinstaller -F -c -n keep_alive keep_alive.py
 
     # 无窗口后台运行（正式部署）：
     pyinstaller -F -w -n keep_alive keep_alive.py
 """
 
 import ctypes
+import functools
 import logging
 import os
 import sys
 import time
 from ctypes import wintypes
-from datetime import datetime, time as dtime
+from datetime import datetime
 from logging.handlers import TimedRotatingFileHandler
+
+# 脚本版本号：打包时 exe 文件名会自动携带该版本号与构建时间戳
+__version__ = "1.0.0"
 
 # ============================================================================
 # 一、可配置参数（按需修改）
 # ============================================================================
 
-# 防休眠时间段（24 小时制，可跨天：起始时间 > 结束时间即表示跨天）
-# 例：("18:00", "09:00") 表示 18:00 ~ 次日 09:00
-ACTIVE_PERIODS = [
-    ("18:00", "09:00"),   # 晚上下班后 ~ 次日早上
-    ("11:30", "14:00"),   # 中午午休
-]
-
 # 防休眠动作触发间隔（秒）——测试阶段设为半小时（1800 秒），方便观察日志
 ACTION_INTERVAL_SECONDS = 1800
 
-# 非防休眠时段（白天工作时段）的挂起检查间隔（秒）
-IDLE_CHECK_INTERVAL_SECONDS = 1800
-
-# 处于防休眠时段时，循环检测时间的节拍（秒），越短越能及时感知时段切换
-ACTIVE_TICK_SECONDS = 30
+# 主循环轮询节拍（秒）：脚本每隔该时长醒来检查一次是否到了动作时间，
+# 越短响应越及时，但会略微增加 CPU 占用
+TICK_SECONDS = 30
 
 # 防休眠动作方式："key" 模拟按键 / "mouse" 鼠标微移 / "both" 两者都做
+# 说明：按键 / 鼠标只是补充手段，真正的防休眠由 SetThreadExecutionState 保证
 WAKE_METHOD = "key"
 
-# 是否额外调用 SetThreadExecutionState 阻止系统休眠（推荐开启）
+# 是否调用 SetThreadExecutionState 阻止系统休眠 / 关闭显示器（强烈推荐开启）
 USE_EXECUTION_STATE = True
 
 # 日志文件保留天数
@@ -181,38 +179,42 @@ def setup_logging():
 
 
 # ============================================================================
-# 四、时间判断
+# 四、防休眠动作实现
 # ============================================================================
 
-def _parse_hhmm(text):
-    """把 "HH:MM" 字符串解析为 datetime.time 对象。"""
-    hour, minute = text.strip().split(":")
-    return dtime(int(hour), int(minute))
+@functools.lru_cache(maxsize=1)
+def _user32():
+    """获取 user32.dll 并声明关键 API 的参数/返回类型。
+
+    显式声明 argtypes / restype 可避免 64 位系统下指针被截断导致 SendInput
+    返回 0（仅成功发送 0 个事件）的问题；use_last_error=True 使
+    ctypes.get_last_error() 能拿到真实错误码。
+    """
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
+    user32.SendInput.restype = wintypes.UINT
+    user32.keybd_event.argtypes = [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, wintypes.ULONG_PTR]
+    user32.keybd_event.restype = None
+    user32.mouse_event.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.ULONG_PTR]
+    user32.mouse_event.restype = None
+    return user32
 
 
-def is_in_active_period(now_time):
-    """判断给定时间是否处于任一防休眠时间段内。"""
-    for start_str, end_str in ACTIVE_PERIODS:
-        start = _parse_hhmm(start_str)
-        end = _parse_hhmm(end_str)
-        if start <= end:
-            # 不跨天：start <= now < end
-            if start <= now_time < end:
-                return True
-        else:
-            # 跨天：now >= start 或 now < end
-            if now_time >= start or now_time < end:
-                return True
-    return False
+@functools.lru_cache(maxsize=1)
+def _kernel32():
+    """获取 kernel32.dll 并声明 SetThreadExecutionState 的返回类型。"""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.SetThreadExecutionState.restype = wintypes.DWORD
+    return kernel32
 
-
-# ============================================================================
-# 五、防休眠动作实现
-# ============================================================================
 
 def press_key(vk=VK_F15):
-    """模拟按下并立即释放一颗按键（默认 F15）。"""
-    user32 = ctypes.windll.user32
+    """模拟按下并立即释放一颗按键（默认 F15）。
+
+    优先使用 SendInput；若被系统拦截（例如远程桌面会话锁定、UIPI 权限限制），
+    则降级使用旧版 keybd_event 再尝试一次。
+    """
+    user32 = _user32()
     inputs = (INPUT * 2)()
 
     # 按下
@@ -227,15 +229,19 @@ def press_key(vk=VK_F15):
 
     sent = user32.SendInput(2, ctypes.byref(inputs), ctypes.sizeof(INPUT))
     if sent != 2:
-        raise OSError(f"SendInput 仅成功发送 {sent}/2 个键盘事件")
+        err = ctypes.get_last_error()
+        # 降级：改用旧版 keybd_event 再发一次
+        user32.keybd_event(vk, 0, 0, 0)
+        user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
+        raise OSError(f"SendInput 仅成功发送 {sent}/2 个键盘事件（错误码 {err}）")
 
 
 def move_mouse(pixels=1):
     """让鼠标相对当前位置微移 N 像素再移回，以刷新系统空闲计时。"""
-    user32 = ctypes.windll.user32
+    user32 = _user32()
     inputs = (INPUT * 2)()
 
-    # 向右移动 1 像素
+    # 向右移动 N 像素
     inputs[0].type = INPUT_MOUSE
     inputs[0].union.mi.dx = pixels
     inputs[0].union.mi.dy = 0
@@ -249,90 +255,88 @@ def move_mouse(pixels=1):
 
     sent = user32.SendInput(2, ctypes.byref(inputs), ctypes.sizeof(INPUT))
     if sent != 2:
-        raise OSError(f"SendInput 仅成功发送 {sent}/2 个鼠标事件")
+        err = ctypes.get_last_error()
+        # 降级：改用旧版 mouse_event 再发一次
+        user32.mouse_event(MOUSEEVENTF_MOVE, pixels, 0, 0, 0)
+        user32.mouse_event(MOUSEEVENTF_MOVE, -pixels, 0, 0, 0)
+        raise OSError(f"SendInput 仅成功发送 {sent}/2 个鼠标事件（错误码 {err}）")
 
 
 def keep_system_awake():
-    """调用 Windows API 阻止系统进入睡眠 / 关闭显示器。"""
-    ctypes.windll.kernel32.SetThreadExecutionState(
+    """调用 Windows API 阻止系统进入睡眠 / 关闭显示器。
+
+    这是防休眠的核心手段：即使会话锁定、远程桌面断开，也依然有效。
+    """
+    _kernel32().SetThreadExecutionState(
         ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
     )
 
 
-def clear_system_awake():
-    """清除保持唤醒标志，恢复正常电源管理策略。"""
-    ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS)
-
-
 def perform_wake_action():
-    """执行一次防休眠动作；单一方式失败时降级，并记录警告而不中断。"""
-    if WAKE_METHOD in ("key", "both"):
-        try:
-            press_key(VK_F15)
-        except OSError as exc:
-            logger.warning("模拟按键失败：%s", exc)
+    """执行一次防休眠动作。
 
-    if WAKE_METHOD in ("mouse", "both"):
-        try:
-            move_mouse()
-        except OSError as exc:
-            logger.warning("鼠标微移失败：%s", exc)
+    SetThreadExecutionState 是可靠的防休眠手段；按键 / 鼠标仅为补充，
+    被系统拦截时仅记录 INFO 而非告警。仅当所有方式都失败时才记录 WARNING。
+    """
+    any_ok = False
 
     if USE_EXECUTION_STATE:
         try:
             keep_system_awake()
+            any_ok = True
         except OSError as exc:
             logger.warning("SetThreadExecutionState 调用失败：%s", exc)
 
+    if WAKE_METHOD in ("key", "both"):
+        try:
+            press_key(VK_F15)
+            any_ok = True
+        except OSError as exc:
+            logger.info("模拟按键未生效（不影响防休眠）：%s", exc)
+
+    if WAKE_METHOD in ("mouse", "both"):
+        try:
+            move_mouse()
+            any_ok = True
+        except OSError as exc:
+            logger.info("鼠标微移未生效（不影响防休眠）：%s", exc)
+
+    if not any_ok:
+        logger.warning("所有防休眠动作均未成功，系统可能仍会休眠")
+
 
 # ============================================================================
-# 六、主循环
+# 五、主循环
 # ============================================================================
 
 def main():
     setup_logging()
 
     logger.info("=" * 50)
-    logger.info("云桌面防休眠脚本已启动")
-    logger.info("防休眠时间段：%s", ACTIVE_PERIODS)
+    logger.info("云桌面防关机守护脚本已启动（版本 v%s）", __version__)
+    logger.info("运行模式：全天候 24 小时防关机 / 防休眠")
     logger.info(
-        "动作间隔：%s 秒；挂起检查间隔：%s 秒；防休眠方式：%s",
+        "动作间隔：%s 秒；轮询节拍：%s 秒；防休眠方式：%s；SetThreadExecutionState：%s",
         ACTION_INTERVAL_SECONDS,
-        IDLE_CHECK_INTERVAL_SECONDS,
+        TICK_SECONDS,
         WAKE_METHOD,
+        "开启" if USE_EXECUTION_STATE else "关闭",
     )
 
-    in_active = False          # 是否正处于防休眠时段
-    last_action_time = 0.0     # 上次触发动作的单调时间戳（初始为 0，进入时段后立即触发一次）
+    last_action_time = 0.0  # 上次触发动作的单调时间戳（初始为 0，启动后立即触发一次）
 
     while True:
         try:
             now = datetime.now()
-            active = is_in_active_period(now.time())
 
-            if active:
-                # 刚进入防休眠时段时记录日志
-                if not in_active:
-                    in_active = True
-                    logger.info("进入防休眠时段（当前时间 %s）", now.strftime("%H:%M:%S"))
+            # 达到动作间隔则触发一次唤醒动作
+            if time.monotonic() - last_action_time >= ACTION_INTERVAL_SECONDS:
+                perform_wake_action()
+                last_action_time = time.monotonic()
+                logger.info("已触发防休眠动作（%s）", now.strftime("%Y-%m-%d %H:%M:%S"))
 
-                # 达到动作间隔则触发一次唤醒动作
-                if time.monotonic() - last_action_time >= ACTION_INTERVAL_SECONDS:
-                    perform_wake_action()
-                    last_action_time = time.monotonic()
-                    logger.info("已触发防休眠动作（%s）", now.strftime("%Y-%m-%d %H:%M:%S"))
-
-                # 短节拍休眠，以便及时感知时段切换
-                time.sleep(ACTIVE_TICK_SECONDS)
-            else:
-                # 刚退出防休眠时段时记录日志，并清除唤醒标志
-                if in_active:
-                    in_active = False
-                    clear_system_awake()
-                    logger.info("已退出防休眠时段（当前时间 %s）", now.strftime("%H:%M:%S"))
-
-                # 非工作时段的挂起休眠，降低 CPU 占用
-                time.sleep(IDLE_CHECK_INTERVAL_SECONDS)
+            # 短节拍休眠，既能及时响应停止信号，也避免空转占 CPU
+            time.sleep(TICK_SECONDS)
 
         except KeyboardInterrupt:
             logger.info("收到退出信号，脚本已停止")
@@ -340,7 +344,7 @@ def main():
         except Exception:
             # 偶发异常不应导致脚本崩溃，记录后继续运行
             logger.exception("主循环出现异常，继续运行")
-            time.sleep(IDLE_CHECK_INTERVAL_SECONDS)
+            time.sleep(TICK_SECONDS)
 
 
 def global_excepthook(exc_type, exc_value, exc_tb):

@@ -25,15 +25,28 @@ jobs:
         pip install pyinstaller
         # 如果 Copilot 的代码用到了第三方库（比如 pynput），请在这里加上 pip install pynput
 
+    - name: Prepare version and timestamp
+      id: meta
+      shell: pwsh
+      run: |
+        $ver = python -c "import keep_alive; print(keep_alive.__version__)"
+        $stamp = Get-Date -Format "yyyyMMdd_HHmmss"
+        "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+        "timestamp=$stamp" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
     - name: Build with PyInstaller
+      shell: pwsh
       run: |
         # -F: 打包成单文件
         # -w: 隐藏控制台黑窗口（后台静默运行）
         # 如果你想在测试阶段看到黑窗口输出日志，可以把 -w 去掉，换成 -c
-        pyinstaller -F -w keep_alive.py 
+        $name = "keep_alive_v${{ steps.meta.outputs.version }}_${{ steps.meta.outputs.timestamp }}"
+        Write-Host "Building $name ..."
+        pyinstaller -F -w -n $name keep_alive.py
+        Get-ChildItem dist
 
     - name: Upload EXE artifact
       uses: actions/upload-artifact@v4
       with:
-        name: KeepAlive-Windows-EXE
-        path: dist/keep_alive.exe
+        name: keep_alive_v${{ steps.meta.outputs.version }}_${{ steps.meta.outputs.timestamp }}
+        path: dist/keep_alive_v*.exe
