@@ -42,7 +42,7 @@ jobs:
         # 如果你想在测试阶段看到黑窗口输出日志，可以把 -w 去掉，换成 -c
         $name = "keep_alive_v${{ steps.meta.outputs.version }}_${{ steps.meta.outputs.timestamp }}"
         Write-Host "Building $name ..."
-        pyinstaller -F -w -n $name keep_alive.py
+        pyinstaller -F -c -n $name keep_alive.py
         Get-ChildItem dist
 
     - name: Upload EXE artifact

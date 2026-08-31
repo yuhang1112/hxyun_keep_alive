@@ -9,7 +9,7 @@
        辅以鼠标微移作为补充手段。
     3. 模拟按键 / 鼠标被系统拦截（如远程桌面锁定、UIPI 权限限制）时，不再当作
        告警，仅记录 INFO 日志——因为真正的防休眠由 SetThreadExecutionState 保证。
-    4. 日志同时输出到控制台与同目录 keep_alive.log（按天滚动，默认保留 7 天）。
+    4. 日志同时输出到控制台与同目录 keep_alive.log.txt（按天滚动，默认保留 7 天）。
     5. 全局异常捕获，偶发的系统调用失败不会导致脚本静默崩溃。
 
 适用范围：
@@ -34,7 +34,7 @@ from datetime import datetime
 from logging.handlers import TimedRotatingFileHandler
 
 # 脚本版本号：打包时 exe 文件名会自动携带该版本号与构建时间戳
-__version__ = "1.0.1"
+__version__ = "1.0.2"
 
 # ============================================================================
 # 一、可配置参数（按需修改）
@@ -57,8 +57,8 @@ USE_EXECUTION_STATE = True
 # 日志文件保留天数
 LOG_BACKUP_DAYS = 7
 
-# 日志文件名
-LOG_FILE_NAME = "keep_alive.log"
+# 日志文件名（统一以 .txt 结尾，方便直接双击用记事本打开）
+LOG_FILE_NAME = "keep_alive.log.txt"
 
 # ============================================================================
 # 二、Windows 原生 API 相关定义（仅依赖 ctypes，避免引入第三方库）
@@ -179,6 +179,8 @@ def setup_logging():
             backupCount=LOG_BACKUP_DAYS,
             encoding="utf-8",
         )
+        # 让滚动备份文件名也以 .txt 结尾（默认是 <文件名>.<日期>，改为 <文件名>.<日期>.txt）
+        file_handler.suffix = "%Y-%m-%d.txt"
         file_handler.setFormatter(formatter)
         root.addHandler(file_handler)
     except OSError as exc:
